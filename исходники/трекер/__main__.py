@@ -1,4 +1,4 @@
-"""Трекер поднимающегося диска — CLI для команды Бобры."""
+"""Поднимающийся диск — единый CLI: трекер + симуляция."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 _ИСХОДНИКИ = Path(__file__).resolve().parents[1]
-КОРЕНЬ = _ИСХОДНИКИ.parent  # tracker/
+КОРЕНЬ = _ИСХОДНИКИ.parent
 if str(_ИСХОДНИКИ) not in sys.path:
     sys.path.insert(0, str(_ИСХОДНИКИ))
 
@@ -36,14 +36,37 @@ def _cmd_обработать(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_смоделировать(args: argparse.Namespace) -> int:
+    from модель.прогон import запустить_прогон
+
+    запустить_прогон(
+        корень=КОРЕНЬ,
+        W_мм_с=args.W_мм_с,
+        delta_мм=args.delta_мм,
+        R_мм=args.R_мм,
+        масса_г=args.масса_г,
+        длительность_с=args.длительность_с,
+        Y0_мм=args.Y0_мм,
+        Z0_мм=args.Z0_мм,
+        Omega0=args.Omega0,
+    )
+    return 0
+
+
+def _cmd_исследования(args: argparse.Namespace) -> int:
+    from модель.запуск_исследований import запустить_исследования
+
+    return запустить_исследования(какие=args.какие)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="трекер",
-        description="Трекер «поднимающийся диск»: метки ArUco и обработка видео",
+        prog="диск",
+        description="Поднимающийся диск: метки, обработка видео, численная модель",
     )
     sub = parser.add_subparsers(dest="команда", required=True)
 
-    p_метки = sub.add_parser("метки", help="Спросить R/массу, напечатать PDF меток + yaml")
+    p_метки = sub.add_parser("метки", help="PDF меток ArUco + yaml раскладки")
     p_метки.add_argument("--R-мм", dest="R_мм", type=float, default=None)
     p_метки.add_argument("--диаметр-мм", dest="диаметр_мм", type=float, default=None)
     p_метки.add_argument("--масса-г", dest="масса_г", type=float, default=None)
@@ -52,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
         "--интерактив",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Спрашивать недостающие поля в терминале (по умолчанию да)",
+        help="Спрашивать недостающие поля (по умолчанию да)",
     )
     p_метки.set_defaults(func=_cmd_метки)
 
@@ -68,9 +91,33 @@ def main(argv: list[str] | None = None) -> int:
         dest="мин_доля_трека",
         type=float,
         default=0.30,
-        help="Минимальная доля кадров с центром (по умолчанию 0.30); ниже → ошибка",
+        help="Минимальная доля кадров с центром (по умолчанию 0.30)",
     )
     p_обр.set_defaults(func=_cmd_обработать)
+
+    p_сим = sub.add_parser("смоделировать", help="Численный прогон модели → симуляция/")
+    p_сим.add_argument("--W-мм-с", dest="W_мм_с", type=float, default=14.0, help="Скорость привода, мм/с")
+    p_сим.add_argument("--delta-мм", dest="delta_мм", type=float, default=0.0, help="δ, мм (+ правее)")
+    p_сим.add_argument("--R-мм", dest="R_мм", type=float, default=80.0, help="Радиус диска, мм")
+    p_сим.add_argument("--масса-г", dest="масса_г", type=float, default=1000.0)
+    p_сим.add_argument("--длительность-с", dest="длительность_с", type=float, default=20.0)
+    p_сим.add_argument("--Y0-мм", dest="Y0_мм", type=float, default=40.0)
+    p_сим.add_argument("--Z0-мм", dest="Z0_мм", type=float, default=0.0)
+    p_сим.add_argument("--Omega0", dest="Omega0", type=float, default=0.8)
+    p_сим.set_defaults(func=_cmd_смоделировать)
+
+    p_иссл = sub.add_parser(
+        "исследования",
+        help="Пакет численных экспериментов → эксперименты/ (долго)",
+    )
+    p_иссл.add_argument(
+        "какие",
+        nargs="?",
+        default="базовые",
+        choices=["базовые", "продвинутые", "все", "gif-базовые", "gif-продвинутые"],
+        help="Какой пакет запустить",
+    )
+    p_иссл.set_defaults(func=_cmd_исследования)
 
     args = parser.parse_args(argv)
     return int(args.func(args))
