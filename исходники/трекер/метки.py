@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -53,17 +54,38 @@ def сгенерировать_маркер_png(словарь, id_: int, px: in
     return Image.fromarray(rgb)
 
 
-@lru_cache(maxsize=1)
-def _путь_ttf() -> Path | None:
-    кандидаты = [
+def _кандидаты_шрифтов(*, bold: bool = False) -> list[Path]:
+    """Системные TTF с кириллицей: macOS, Linux, Windows."""
+    win = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    if bold:
+        return [
+            Path("/Library/Fonts/DejaVuSans-Bold.ttf"),
+            Path("/Library/Fonts/Arial Unicode.ttf"),
+            Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
+            Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
+            win / "arialbd.ttf",
+            win / "Arial Bold.ttf",
+            win / "DejaVuSans-Bold.ttf",
+            win / "segoeuib.ttf",
+        ]
+    return [
         Path("/Library/Fonts/DejaVuSans.ttf"),
         Path("/Library/Fonts/Arial Unicode.ttf"),
         Path("/System/Library/Fonts/Supplemental/Arial Unicode.ttf"),
         Path("/System/Library/Fonts/Supplemental/Arial.ttf"),
         Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
         Path("/usr/share/fonts/truetype/freefont/FreeSans.ttf"),
+        win / "arial.ttf",
+        win / "arialuni.ttf",
+        win / "Arial.ttf",
+        win / "DejaVuSans.ttf",
+        win / "segoeui.ttf",
     ]
-    for p in кандидаты:
+
+
+@lru_cache(maxsize=1)
+def _путь_ttf() -> Path | None:
+    for p in _кандидаты_шрифтов(bold=False):
         if p.exists():
             return p
     return None
@@ -71,13 +93,7 @@ def _путь_ttf() -> Path | None:
 
 @lru_cache(maxsize=1)
 def _путь_ttf_bold() -> Path | None:
-    кандидаты = [
-        Path("/Library/Fonts/DejaVuSans-Bold.ttf"),
-        Path("/Library/Fonts/Arial Unicode.ttf"),
-        Path("/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
-        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
-    ]
-    for p in кандидаты:
+    for p in _кандидаты_шрифтов(bold=True):
         if p.exists():
             return p
     return _путь_ttf()
