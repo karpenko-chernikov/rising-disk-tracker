@@ -11,8 +11,11 @@ from трекер.трек import КадрПоза
 
 G = 9.81
 
+# Длинные пропуски детекции не заливать — иначе Savitzky–Golay и Ω портят соседние кадры.
+МАКС_ДЫРА_КАДРОВ = 5
 
-def _savgol_safe(y: np.ndarray, fps: float, window_s: float = 0.25) -> np.ndarray:
+
+def _savgol_сегмент(y: np.ndarray, fps: float, window_s: float) -> np.ndarray:
     n = len(y)
     if n < 5:
         return y.copy()
@@ -25,12 +28,64 @@ def _savgol_safe(y: np.ndarray, fps: float, window_s: float = 0.25) -> np.ndarra
     return savgol_filter(y, w, min(3, w - 1), mode="interp")
 
 
+def _savgol_safe(y: np.ndarray, fps: float, window_s: float = 0.25) -> np.ndarray:
+    """Сглаживание по непрерывным кускам без NaN — длинные дыры не портят края."""
+    out = np.asarray(y, dtype=float).copy()
+    ok = np.isfinite(out)
+    n = len(out)
+    i = 0
+    while i < n:
+        if not ok[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and ok[j]:
+            j += 1
+        if j - i >= 5:
+            out[i:j] = _savgol_сегмент(out[i:j], fps, window_s)
+        i = j
+    return out
+
+
+def _заполнить_короткие_дыры(a: np.ndarray, макс_дыра: int = МАКС_ДЫРА_КАДРОВ) -> np.ndarray:
+    """Линейно заполняет только дыры ≤ макс_дыра кадров, ограниченные валидными точками с обеих сторон."""
+    out = a.copy()
+    ok = np.isfinite(out)
+    if ok.sum() < 2:
+        return out
+    n = len(out)
+    i = 0
+    while i < n:
+        if ok[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not ok[j]:
+            j += 1
+        gap = j - i
+        if (
+            gap <= макс_дыра
+            and i > 0
+            and j < n
+            and ok[i - 1]
+            and ok[j]
+        ):
+            out[i:j] = np.interp(
+                np.arange(i, j),
+                [i - 1, j],
+                [out[i - 1], out[j]],
+            )
+        i = j
+    return out
+
+
 def построить_таблицу(
     кадры: list[КадрПоза],
     *,
     fps: float,
     масса_г: float | None,
     R_мм: float | None,
+    макс_дыра_кадров: int = МАКС_ДЫРА_КАДРОВ,
 ) -> dict[str, np.ndarray]:
     n = len(кадры)
     t = np.array([k.t for k in кадры], dtype=float)
@@ -42,17 +97,9 @@ def построить_таблицу(
     cx = np.array([np.nan if k.cx_px is None else k.cx_px for k in кадры])
     cy = np.array([np.nan if k.cy_px is None else k.cy_px for k in кадры])
 
-    # интерполяция коротких дыр для производных
-    def fill(a: np.ndarray) -> np.ndarray:
-        out = a.copy()
-        ok = np.isfinite(out)
-        if ok.sum() < 2:
-            return out
-        idx = np.arange(n)
-        out[~ok] = np.interp(idx[~ok], idx[ok], out[ok])
-        return out
-
-    Yf, Zf, bf = fill(Y), fill(Z), fill(beta)
+    Yf = _заполнить_короткие_дыры(Y, макс_дыра_кадров)
+    Zf = _заполнить_короткие_дыры(Z, макс_дыра_кадров)
+    bf = _заполнить_короткие_дыры(beta, макс_дыра_кадров)
     Ys = _savgol_safe(Yf, fps)
     Zs = _savgol_safe(Zf, fps)
     bs = _savgol_safe(bf, fps)

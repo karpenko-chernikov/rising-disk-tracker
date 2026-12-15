@@ -28,7 +28,12 @@ def _cmd_метки(args: argparse.Namespace) -> int:
 def _cmd_обработать(args: argparse.Namespace) -> int:
     from трекер.обработка import запустить_обработку
 
-    return запустить_обработку(корень=КОРЕНЬ, только=args.файл)
+    return запустить_обработку(
+        корень=КОРЕНЬ,
+        только=args.файл,
+        force=args.force,
+        мин_доля_трека=args.мин_доля_трека,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -53,6 +58,18 @@ def main(argv: list[str] | None = None) -> int:
 
     p_обр = sub.add_parser("обработать", help="Разобрать видео из папки входящие/")
     p_обр.add_argument("--файл", type=str, default=None, help="Один файл вместо всей очереди")
+    p_обр.add_argument(
+        "--force",
+        action="store_true",
+        help="Не падать из‑за имени без n/d и из‑за низкой доли трека",
+    )
+    p_обр.add_argument(
+        "--мин-доля-трека",
+        dest="мин_доля_трека",
+        type=float,
+        default=0.30,
+        help="Минимальная доля кадров с центром (по умолчанию 0.30); ниже → ошибка",
+    )
     p_обр.set_defaults(func=_cmd_обработать)
 
     args = parser.parse_args(argv)
