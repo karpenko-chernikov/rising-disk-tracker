@@ -117,14 +117,24 @@ def сохранить_оверлей(
             lines.append(f"n={hud['n_об_мин']}rpm (drive wheel) d={hud.get('delta_мм')}mm")
         if hud.get("W_мм_с") is not None:
             lines.append(f"W={hud['W_мм_с']:.1f}mm/s (drive linear)")
-        # компактная легенда раз в начале
         if i == 0:
             lines.append("trail=center path | boxes=ArUco")
-        y0 = 28
+
+        # Тёмная подложка + один проход текста (обводка+заливка на mp4v даёт «двоение»)
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale, thickness, pad, line_h = 0.7, 2, 10, 26
+        sizes = [cv2.getTextSize(line, font, scale, thickness)[0] for line in lines]
+        box_w = max((s[0] for s in sizes), default=0) + 2 * pad
+        box_h = len(lines) * line_h + pad
+        x0, y0 = 8, 8
+        overlay = frame.copy()
+        cv2.rectangle(overlay, (x0, y0), (x0 + box_w, y0 + box_h), (0, 0, 0), -1)
+        cv2.addWeighted(overlay, 0.55, frame, 0.45, 0, frame)
+        ty = y0 + pad + 18
         for line in lines:
-            cv2.putText(frame, line, (16, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (20, 20, 20), 3, cv2.LINE_AA)
-            cv2.putText(frame, line, (16, y0), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (230, 230, 230), 1, cv2.LINE_AA)
-            y0 += 24
+            cv2.putText(frame, line, (x0 + pad, ty), font, scale, (240, 240, 240), thickness, cv2.LINE_AA)
+            ty += line_h
+
         if k.quality < 0.25 or k.n_меток < 2:
             cv2.rectangle(frame, (0, 0), (w - 1, h - 1), (0, 0, 255), 3)
 
