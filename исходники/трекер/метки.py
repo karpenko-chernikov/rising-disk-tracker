@@ -285,6 +285,8 @@ def запустить_метки(
         заметка = ""
 
     assert r_мм is not None and масса_г is not None and id_диска
+    # убрать управляющие символы — иначе Excel (openpyxl) падает при записи сводки
+    id_диска = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(id_диска)).strip()
 
     a_мм = сторона_aruco_мм(r_мм, cfg)
     r_m = round(cfg["доля_радиуса_меток"] * r_мм, 2)
