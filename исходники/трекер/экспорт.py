@@ -2,12 +2,34 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 from трекер.сводка_дня import строка_сводки_с_описаниями
+
+# openpyxl запрещает управляющие символы в ячейках (кроме \\t \\n \\r).
+_НЕДОПУСТИМЫЕ_В_EXCEL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _очистить_для_excel(значение: Any) -> Any:
+    if isinstance(значение, str):
+        return _НЕДОПУСТИМЫЕ_В_EXCEL.sub("", значение)
+    return значение
+
+
+def _очистить_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    for col in out.columns:
+        if out[col].dtype == object:
+            out[col] = out[col].map(
+                lambda x: _очистить_для_excel(x) if isinstance(x, str) else x
+            )
+    # имена колонок тоже могут содержать мусор из Windows
+    out.columns = [_очистить_для_excel(c) if isinstance(c, str) else c for c in out.columns]
+    return out
 
 # ключ → (короткий заголовок, подробное описание)
 _СЛОВАРЬ: dict[str, tuple[str, str]] = {
@@ -47,16 +69,18 @@ def сохранить_ряд(табл: dict[str, Any], out_dir: Path) -> None:
     df = pd.DataFrame(табл)
     df.to_csv(out_dir / "ряд_по_времени.csv", index=False, float_format="%.8g")
     rename = {k: _СЛОВАРЬ[k][0] for k in df.columns if k in _СЛОВАРЬ}
-    df_ru = df.rename(columns=rename)
-    словарь = pd.DataFrame(
-        [
-            {
-                "колонка_в_Excel": v[0],
-                "ключ": k,
-                "что_означает": v[1],
-            }
-            for k, v in _СЛОВАРЬ.items()
-        ]
+    df_ru = _очистить_dataframe(df.rename(columns=rename))
+    словарь = _очистить_dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "колонка_в_Excel": v[0],
+                    "ключ": k,
+                    "что_означает": v[1],
+                }
+                for k, v in _СЛОВАРЬ.items()
+            ]
+        )
     )
     with pd.ExcelWriter(out_dir / "ряд_по_времени.xlsx", engine="openpyxl") as w:
         df_ru.to_excel(w, sheet_name="ряд", index=False)
@@ -65,17 +89,19 @@ def сохранить_ряд(табл: dict[str, Any], out_dir: Path) -> None:
 
 def обновить_сводку(день_dir: Path, строка: dict[str, Any]) -> None:
     path = день_dir / "сводка.xlsx"
-    new = pd.DataFrame([строка])
+    clean_row = {k: _очистить_для_excel(v) for k, v in строка.items()}
+    new = pd.DataFrame([clean_row])
     if path.exists():
         old = pd.read_excel(path)
         if "ролик" in old.columns:
-            old = old[old["ролик"] != строка.get("ролик")]
+            old = old[old["ролик"] != clean_row.get("ролик")]
         df = pd.concat([old, new], ignore_index=True)
     else:
         df = new
+    df = _очистить_dataframe(df)
     desc = строка_сводки_с_описаниями()
     with pd.ExcelWriter(path, engine="openpyxl") as w:
         df.to_excel(w, sheet_name="сводка", index=False)
-        pd.DataFrame(
-            [{"колонка": k, "что_означает": v} for k, v in desc.items()]
+        _очистить_dataframe(
+            pd.DataFrame([{"колонка": k, "что_означает": v} for k, v in desc.items()])
         ).to_excel(w, sheet_name="словарь", index=False)
