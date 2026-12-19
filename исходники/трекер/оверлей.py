@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any, Literal
 
@@ -71,9 +72,19 @@ def сохранить_оверлей(
                     cv2.LINE_AA,
                 )
 
-        if k.cx_px is not None and k.cy_px is not None:
+        # Хвост только по уверенным кадрам; разрыв — не соединять «лучами»
+        уверен = (
+            k.cx_px is not None
+            and k.cy_px is not None
+            and k.quality >= 0.2
+            and (k.n_меток >= 2 or k.quality >= 0.35)
+        )
+        if уверен:
             cx, cy = int(round(k.cx_px)), int(round(k.cy_px))
-            cv2.circle(frame, (cx, cy), 6, (0, 230, 255), -1)
+            if trail:
+                px, py = trail[-1]
+                if math.hypot(cx - px, cy - py) > 0.25 * min(w, h):
+                    trail.clear()  # большой скачок — новый сегмент
             trail.append((cx, cy))
             if режим_хвоста == "ускользающий" and len(trail) > trail_len:
                 trail = trail[-trail_len:]
@@ -81,12 +92,11 @@ def сохранить_оверлей(
             n = len(trail)
             for j in range(1, n):
                 if режим_хвоста == "ускользающий":
-                    # ярче к «сейчас», тусклее к прошлому
                     f = j / max(n - 1, 1)
                     color = (
-                        int(80 + 175 * f),   # B
-                        int(60 + 120 * f),   # G
-                        0,                  # R → голубой
+                        int(80 + 175 * f),
+                        int(60 + 120 * f),
+                        0,
                     )
                     thickness = 1 if f < 0.4 else 2
                 else:
@@ -94,6 +104,7 @@ def сохранить_оверлей(
                     thickness = 2
                 cv2.line(frame, trail[j - 1], trail[j], color, thickness, cv2.LINE_AA)
 
+            cv2.circle(frame, (cx, cy), 6, (0, 230, 255), -1)
             if k.beta_рад is not None:
                 L = 40
                 dx = int(L * np.cos(k.beta_рад))
@@ -101,6 +112,10 @@ def сохранить_оверлей(
                 cv2.arrowedLine(
                     frame, (cx, cy), (cx + dx, cy + dy), (255, 0, 255), 2, tipLength=0.3
                 )
+        else:
+            # пауза детекции — не тянуть линию через дыру
+            if режим_хвоста == "ускользающий":
+                trail.clear()
 
         lines = [
             f"t={k.t:.2f}s | markers={k.n_меток}/3 | Q={k.quality:.2f}",
