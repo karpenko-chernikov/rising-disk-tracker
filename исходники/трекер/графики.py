@@ -10,6 +10,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.collections import LineCollection
+from matplotlib.colors import Normalize
 
 from трекер.ряды import спектр_omega
 
@@ -42,15 +44,41 @@ def _glow(ax, x, y, color, lw=1.6):
     ax.plot(x, y, color=color, lw=lw)
 
 
+def _path_time_gradient(ax, x, y, t, *, cmap="plasma", lw=2.0):
+    """Ломаная, цвет сегментов = время. Возвращает LineCollection для colorbar."""
+    if len(x) < 2:
+        return None
+    pts = np.column_stack([x, y]).reshape(-1, 1, 2)
+    segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
+    t_mid = 0.5 * (t[:-1] + t[1:])
+    lc = LineCollection(
+        segs,
+        cmap=cmap,
+        norm=Normalize(vmin=float(np.nanmin(t)), vmax=float(np.nanmax(t))),
+        linewidths=lw,
+        capstyle="round",
+        joinstyle="round",
+    )
+    lc.set_array(t_mid)
+    # лёгкое свечение под градиентом
+    ax.plot(x, y, color="#ffffff", lw=lw + 3.5, alpha=0.08, zorder=2)
+    ax.add_collection(lc)
+    return lc
+
+
 def _save(fig, path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, dpi=140, bbox_inches="tight", facecolor=fig.get_facecolor())
     plt.close(fig)
 
 
-def _finite(x, y):
+def _finite(x, y, *extra):
     m = np.isfinite(x) & np.isfinite(y)
-    return x[m], y[m]
+    for e in extra:
+        m &= np.isfinite(e)
+    out = [x[m], y[m]]
+    out.extend(e[m] for e in extra)
+    return tuple(out)
 
 
 def сохранить_графики(
@@ -67,16 +95,21 @@ def сохранить_графики(
     q = табл["качество"]
     сводка = сводка or {}
 
-    # траектория YZ
-    fig, ax = plt.subplots(figsize=(6.5, 6.5))
-    x, y = _finite(Y, Z)
+    # траектория YZ — цвет = время
+    fig, ax = plt.subplots(figsize=(6.8, 6.5))
+    x, y, tt = _finite(Y, Z, t)
     if len(x):
-        _glow(ax, x, y, CYAN)
-        ax.scatter([x[0]], [y[0]], c=YELL, s=40, zorder=5, label="старт")
-        ax.scatter([x[-1]], [y[-1]], c=CYAN, s=50, marker="D", zorder=5, label="финиш")
+        lc = _path_time_gradient(ax, x, y, tt, cmap="plasma", lw=2.0)
+        ax.scatter([x[0]], [y[0]], c=YELL, s=48, zorder=6, label="старт", edgecolors="#222", linewidths=0.4)
+        ax.scatter([x[-1]], [y[-1]], c="#ffffff", s=56, marker="D", zorder=6, label="финиш", edgecolors="#222", linewidths=0.5)
+        if lc is not None:
+            cb = fig.colorbar(lc, ax=ax, fraction=0.046, pad=0.04)
+            cb.set_label("t, с — время от начала ролика")
+            cb.ax.yaxis.set_tick_params(color=FG)
+            plt.setp(plt.getp(cb.ax.axes, "yticklabels"), color=FG)
     ax.set_xlabel("Y, м  (вправо по кадру)")
     ax.set_ylabel("Z, м  (вверх по кадру)")
-    ax.set_title("Траектория центра диска (ЦМ)\nЖёлтый=старт, ромб=конец")
+    ax.set_title("Траектория центра диска (ЦМ)\nЦвет линии = время (тёмное→светлое)")
     ax.set_aspect("equal", adjustable="datalim")
     ax.legend(facecolor=BG, edgecolor="#333355", labelcolor=FG)
     if заголовок:
@@ -125,25 +158,31 @@ def сохранить_графики(
         "Для надёжного центра нужно ≥2; идеально 3.",
     )
 
-    # фазы
-    fig, ax = plt.subplots(figsize=(6, 5))
-    x, y = _finite(Y, Om)
+    # фазы — тоже с градиентом времени
+    fig, ax = plt.subplots(figsize=(6.4, 5))
+    x, y, tt = _finite(Y, Om, t)
     if len(x):
-        _glow(ax, x, y, MGNT, lw=1.2)
-        ax.scatter([x[0]], [y[0]], c=YELL, s=40, zorder=5)
-        ax.scatter([x[-1]], [y[-1]], c=CYAN, s=50, marker="D", zorder=5)
+        lc = _path_time_gradient(ax, x, y, tt, cmap="plasma", lw=1.4)
+        ax.scatter([x[0]], [y[0]], c=YELL, s=40, zorder=6)
+        ax.scatter([x[-1]], [y[-1]], c="#ffffff", s=50, marker="D", zorder=6)
+        if lc is not None:
+            cb = fig.colorbar(lc, ax=ax, fraction=0.046, pad=0.04)
+            cb.set_label("t, с")
     ax.set_xlabel("Y, м")
     ax.set_ylabel("Ω, рад/с")
-    ax.set_title("Фазовый портрет Y–Ω\nЗамкнутая кривая ≈ периодика; клубок ≈ хаос")
+    ax.set_title("Фазовый портрет Y–Ω\nЦвет = время; замкнутая кривая ≈ периодика")
     _save(fig, out / "фаза_Y_Omega.png")
 
-    fig, ax = plt.subplots(figsize=(6, 5))
-    x, y = _finite(Z, Om)
+    fig, ax = plt.subplots(figsize=(6.4, 5))
+    x, y, tt = _finite(Z, Om, t)
     if len(x):
-        _glow(ax, x, y, GREE, lw=1.2)
+        lc = _path_time_gradient(ax, x, y, tt, cmap="plasma", lw=1.4)
+        if lc is not None:
+            cb = fig.colorbar(lc, ax=ax, fraction=0.046, pad=0.04)
+            cb.set_label("t, с")
     ax.set_xlabel("Z, м")
     ax.set_ylabel("Ω, рад/с")
-    ax.set_title("Фазовый портрет Z–Ω")
+    ax.set_title("Фазовый портрет Z–Ω\nЦвет = время")
     _save(fig, out / "фаза_Z_Omega.png")
 
     # спектр
