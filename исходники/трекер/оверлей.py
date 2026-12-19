@@ -56,15 +56,29 @@ def сохранить_оверлей(
             break
         k = кадры[i]
 
-        if k.R_диска_px is not None and k.cx_px is not None and k.cy_px is not None:
-            cv2.circle(
-                frame,
-                (int(round(k.cx_px)), int(round(k.cy_px))),
-                int(round(k.R_диска_px)),
-                (0, 200, 80),
-                2,
-                cv2.LINE_AA,
-            )
+        if k.cx_px is not None and k.cy_px is not None:
+            if k.эллипс is not None:
+                maj, minor, ang = k.эллипс
+                cv2.ellipse(
+                    frame,
+                    (int(round(k.cx_px)), int(round(k.cy_px))),
+                    (max(1, int(round(maj / 2))), max(1, int(round(minor / 2)))),
+                    float(ang),
+                    0,
+                    360,
+                    (0, 200, 80),
+                    2,
+                    cv2.LINE_AA,
+                )
+            elif k.R_диска_px is not None:
+                cv2.circle(
+                    frame,
+                    (int(round(k.cx_px)), int(round(k.cy_px))),
+                    int(round(k.R_диска_px)),
+                    (0, 200, 80),
+                    2,
+                    cv2.LINE_AA,
+                )
 
         for id_, pts in k.углы_меток_px.items():
             pts_i = pts.astype(np.int32).reshape(-1, 1, 2)

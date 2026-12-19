@@ -31,6 +31,7 @@ class КадрПоза:
     углы_меток_px: dict[int, np.ndarray] = field(default_factory=dict)
     центры_меток_px: dict[int, tuple[float, float]] = field(default_factory=dict)
     R_диска_px: float | None = None
+    эллипс: tuple[float, float, float] | None = None  # не используем; для оверлея
 
 
 def _словарь(имя: str):
@@ -68,6 +69,17 @@ def _развернуть_к(prev: float | None, ang: float) -> float:
     return prev + d
 
 
+def _disk_fill(mask: np.ndarray, cx: float, cy: float, r: float) -> tuple[float, float]:
+    """Заполнение диска и кольца у края (0..1)."""
+    h, w = mask.shape[:2]
+    yy, xx = np.ogrid[:h, :w]
+    disk = (xx - cx) ** 2 + (yy - cy) ** 2 <= (0.92 * r) ** 2
+    ring = disk & ((xx - cx) ** 2 + (yy - cy) ** 2 >= (0.55 * r) ** 2)
+    fill = float(mask[disk].mean() / 255.0) if disk.any() else 0.0
+    ring_f = float(mask[ring].mean() / 255.0) if ring.any() else 0.0
+    return fill, ring_f
+
+
 def найти_диск(
     frame: np.ndarray,
     *,
@@ -77,8 +89,8 @@ def найти_диск(
 ) -> tuple[float, float, float, float] | None:
     """Белый диск на тёмном фоне → (cx, cy, R_px, score).
 
-    Стойка перекрывает диск → контур «полумесяц», круглость падает до ~0.3 —
-    поэтому порог мягкий, а при наличии прошлого кадра сильно штрафуем уезд.
+    Стойка режет диск → minEnclosingCircle уезжает в белую массу.
+    Основной путь: Hough по краю + fill кольца. История жёстко режет прыжки.
     """
     h, w = frame.shape[:2]
     hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
@@ -90,66 +102,76 @@ def найти_диск(
     max_r = 0.55 * min(w, h)
     best = None
     best_score = -1e9
+    prev_fill = None
+    if prev_cx is not None and prev_cy is not None and prev_r is not None:
+        prev_fill, _ = _disk_fill(mask, prev_cx, prev_cy, prev_r)
 
-    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    for c in cnts:
-        area = cv2.contourArea(c)
-        if area < math.pi * (min_r**2) * 0.2:
-            continue
-        (cx, cy), r = cv2.minEnclosingCircle(c)
+    def _consider(cx: float, cy: float, r: float, base: float) -> None:
+        nonlocal best, best_score
         if r < min_r or r > max_r:
-            continue
-        circ = float(area / (math.pi * r * r + 1e-9))
-        # стойка «откусывает» сегмент → circ часто 0.28–0.45
-        if circ < 0.25:
-            continue
-        score = circ * 2.0 + min(area, 1e7) / 1e6
+            return
         if prev_cx is not None and prev_cy is not None and prev_r is not None:
             dist = math.hypot(cx - prev_cx, cy - prev_cy)
             dr = abs(r - prev_r) / max(prev_r, 1.0)
-            score += 4.0 * max(0.0, 1.0 - dist / max(0.5 * prev_r, 1.0))
-            score += 2.5 * max(0.0, 1.0 - dr)
-            if dist > 0.6 * prev_r:
-                score -= 2.0
+            # узкий коридор вокруг прошлого круга (анти-уезд в белую массу)
+            if dist > 0.28 * prev_r or dr > 0.18:
+                return
+        fill, ring_f = _disk_fill(mask, cx, cy, r)
+        if fill < 0.30 or ring_f < 0.32:
+            return
+        # не уезжать в сторону, если там fill хуже чем у якоря
+        if prev_fill is not None and fill + 0.03 < prev_fill:
+            if math.hypot(cx - prev_cx, cy - prev_cy) > 0.08 * prev_r:
+                return
+        score = base + 1.6 * fill + 2.4 * ring_f
+        if prev_cx is not None and prev_cy is not None and prev_r is not None:
+            dist = math.hypot(cx - prev_cx, cy - prev_cy)
+            dr = abs(r - prev_r) / max(prev_r, 1.0)
+            score += 10.0 * max(0.0, 1.0 - dist / max(0.28 * prev_r, 1.0))
+            score += 4.0 * max(0.0, 1.0 - dr / 0.18)
         if score > best_score:
             best_score = score
-            best = (float(cx), float(cy), float(r), float(min(1.0, max(0.0, circ))))
+            best = (float(cx), float(cy), float(r), float(min(1.0, 0.5 * fill + 0.5 * ring_f)))
 
-    # Hough по краю маски — устойчивее к полумесяцу
+    # контур — слабый кандидат (полумесяц врёт)
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < math.pi * (min_r**2) * 0.25:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(c)
+        circ = float(area / (math.pi * r * r + 1e-9))
+        if circ < 0.32:
+            continue
+        _consider(float(cx), float(cy), float(r), base=0.3 * circ)
+
+    # Hough — основной
     edges = cv2.Canny(mask, 50, 150)
-    min_h = int(min_r)
-    max_h = int(max_r)
+    if prev_r is not None:
+        min_h = int(max(min_r, 0.80 * prev_r))
+        max_h = int(min(max_r, 1.20 * prev_r))
+    else:
+        min_h = int(min_r)
+        max_h = int(max_r)
     circles = cv2.HoughCircles(
         edges,
         cv2.HOUGH_GRADIENT,
         dp=1.2,
-        minDist=int(0.4 * min(w, h)),
+        minDist=int(0.35 * min(w, h)),
         param1=100,
-        param2=25,
+        param2=22,
         minRadius=min_h,
         maxRadius=max_h,
     )
     if circles is not None:
         for x, y, r in circles[0]:
-            cx, cy, r = float(x), float(y), float(r)
-            # сколько белого внутри кольца
-            yy, xx = np.ogrid[:h, :w]
-            ring = ((xx - cx) ** 2 + (yy - cy) ** 2 <= r**2) & (
-                (xx - cx) ** 2 + (yy - cy) ** 2 >= (0.55 * r) ** 2
-            )
-            fill = float(mask[ring].mean() / 255.0) if ring.any() else 0.0
-            if fill < 0.35:
-                continue
-            score = 1.5 + fill
-            if prev_cx is not None and prev_cy is not None and prev_r is not None:
-                dist = math.hypot(cx - prev_cx, cy - prev_cy)
-                dr = abs(r - prev_r) / max(prev_r, 1.0)
-                score += 4.0 * max(0.0, 1.0 - dist / max(0.5 * prev_r, 1.0))
-                score += 2.5 * max(0.0, 1.0 - dr)
-            if score > best_score:
-                best_score = score
-                best = (cx, cy, r, float(min(1.0, fill)))
+            _consider(float(x), float(y), float(r), base=2.0)
 
+    if best is None and prev_cx is not None and prev_cy is not None and prev_r is not None:
+        fill, ring_f = _disk_fill(mask, prev_cx, prev_cy, prev_r)
+        if fill >= 0.28 and ring_f >= 0.25:
+            return float(prev_cx), float(prev_cy), float(prev_r), float(min(0.40, 0.5 * fill + 0.5 * ring_f))
+        return None
     return best
 
 
@@ -252,8 +274,13 @@ def трек_видео(
 
     кадры: list[КадрПоза] = []
     prev_cx = prev_cy = prev_r = prev_beta = None
-    # сглаживание центра диска (диск двигается медленно)
-    alpha = 0.35
+    prev_omega = 0.0  # рад/с, для предсказания меток
+    prev_centers: dict[int, tuple[float, float]] = {}
+    low_q_streak = 0
+    cold_better_streak = 0
+    force_reanchor = False  # cold только что принят — прыжок разрешён
+    # сглаживание центра диска (диск/камера двигаются медленно относительно fps)
+    alpha = 0.22
     i = 0
     while True:
         ok, frame = cap.read()
@@ -262,10 +289,48 @@ def трек_видео(
         if макс_кадров is not None and i >= макс_кадров:
             break
         t = i / fps
+        dt = 1.0 / fps
 
         # --- диск ---
-        disk = найти_диск(frame, prev_cx=prev_cx, prev_cy=prev_cy, prev_r=prev_r)
-        # --- метки ---
+        # если долго плохое Q — искать без якоря (иначе «залипаем» мимо диска)
+        use_prev = prev_cx is not None and low_q_streak < 20
+        disk = найти_диск(
+            frame,
+            prev_cx=prev_cx if use_prev else None,
+            prev_cy=prev_cy if use_prev else None,
+            prev_r=prev_r if use_prev else None,
+        )
+        # сверка с холодным поиском: сразу если якорь пуст;
+        # иначе — только если cold стабильно лучше несколько кадров (антидребезг)
+        recheck = (disk is None) or (low_q_streak >= 6) or (i > 0 and i % 20 == 0)
+        if recheck:
+            cold = найти_диск(frame)
+            adopt = False
+            if cold is not None:
+                r_ok = prev_r is None or abs(cold[2] - prev_r) / prev_r < 0.35
+                if disk is None and r_ok:
+                    adopt = True
+                    cold_better_streak = 0
+                elif r_ok and (disk[3] < 0.35 or cold[3] > disk[3] + 0.08):
+                    cold_better_streak += 1
+                    # большая дыра в качестве — перепрыгиваем сразу
+                    if (
+                        cold[3] > disk[3] + 0.25
+                        or cold_better_streak >= 2
+                        or disk[3] < 0.30
+                    ):
+                        adopt = True
+                        cold_better_streak = 0
+                else:
+                    cold_better_streak = 0
+            else:
+                cold_better_streak = 0
+            if adopt and cold is not None:
+                disk = cold
+                force_reanchor = True
+        else:
+            cold_better_streak = 0
+        # --- метки (с ROI вокруг предсказания по ω) ---
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = det.detectMarkers(gray)
         centers: dict[int, tuple[float, float]] = {}
@@ -281,6 +346,41 @@ def трек_видео(
                 centers[id_] = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
                 sides[id_] = _сторона_px(pts)
 
+        # добить пропущенные метки: поиск в ROI вокруг предсказанной позиции
+        if prev_cx is not None and prev_centers and prev_r is not None:
+            dβ = prev_omega * dt
+            cos_b, sin_b = math.cos(dβ), math.sin(dβ)
+            for id_, (mx, my) in prev_centers.items():
+                if id_ in centers:
+                    continue
+                # поворот вокруг центра диска (в кадре y вниз → угол с минусом)
+                dx, dy = mx - prev_cx, my - prev_cy
+                # β растёт против часовой в системе y-up; в кадре:
+                px = prev_cx + dx * cos_b + dy * sin_b
+                py = prev_cy - dx * sin_b + dy * cos_b
+                # ROI пошире: блюр при быстром вращении
+                half = max(28, int(0.18 * prev_r))
+                x0, y0 = max(0, int(px) - half), max(0, int(py) - half)
+                x1, y1 = min(w, int(px) + half), min(h, int(py) + half)
+                if x1 - x0 < 16 or y1 - y0 < 16:
+                    continue
+                roi = gray[y0:y1, x0:x1]
+                # лёгкий contrast stretch — ArUco лучше ловит на блюре
+                roi = cv2.normalize(roi, None, 0, 255, cv2.NORM_MINMAX)
+                c2, id2, _ = det.detectMarkers(roi)
+                if id2 is None:
+                    continue
+                for c, idv in zip(c2, id2.flatten()):
+                    idn = int(idv)
+                    if idn != id_ or idn not in known:
+                        continue
+                    pts = c.reshape(4, 2).astype(float)
+                    pts[:, 0] += x0
+                    pts[:, 1] += y0
+                    углы_px[idn] = pts
+                    centers[idn] = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
+                    sides[idn] = _сторона_px(pts)
+
         k = КадрПоза(
             t=t,
             n_меток=len(centers),
@@ -289,44 +389,111 @@ def трек_видео(
             центры_меток_px=centers,
         )
 
+        # метки обязаны лежать внутри диска — иначе круг точно мимо
+        if disk is not None and centers:
+            dcx, dcy, dR, ds = disk
+            if any(math.hypot(mx - dcx, my - dcy) > 1.02 * dR for mx, my in centers.values()):
+                cold = найти_диск(frame)
+                if cold is not None and all(
+                    math.hypot(mx - cold[0], my - cold[1]) <= 1.02 * cold[2]
+                    for mx, my in centers.values()
+                ):
+                    disk = cold
+
         cx = cy = R_px = None
         disk_score = 0.0
         if disk is not None:
             cx_r, cy_r, R_px, disk_score = disk
-            if prev_cx is not None:
-                cx = (1 - alpha) * prev_cx + alpha * cx_r
-                cy = (1 - alpha) * prev_cy + alpha * cy_r
-                R_px = (1 - alpha) * prev_r + alpha * R_px if prev_r else R_px
+            if prev_cx is not None and prev_cy is not None and prev_r is not None:
+                dist = math.hypot(cx_r - prev_cx, cy_r - prev_cy)
+                # резкий прыжок: cold-reanchor или хороший score при плохом Q
+                if dist > 0.30 * prev_r:
+                    if force_reanchor or disk_score >= 0.48 or (disk_score >= 0.40 and low_q_streak >= 4):
+                        cx, cy = cx_r, cy_r
+                        low_q_streak = 0
+                        force_reanchor = False
+                    else:
+                        # держим prev, но режем score чтобы Q падал и сработал cold
+                        cx, cy, R_px = prev_cx, prev_cy, prev_r
+                        disk_score = min(disk_score, 0.25)
+                        force_reanchor = False
+                else:
+                    cx = (1 - alpha) * prev_cx + alpha * cx_r
+                    cy = (1 - alpha) * prev_cy + alpha * cy_r
+                    R_px = (1 - alpha) * prev_r + alpha * R_px
+                    force_reanchor = False
             else:
                 cx, cy = cx_r, cy_r
+                force_reanchor = False
 
-        # если диска нет, но есть ≥2 метки — fallback Kabsch
+        # анти-дрейф: без меток или при низком Q сверяем fill с cold каждый кадр
+        if cx is not None and R_px is not None and (len(centers) == 0 or low_q_streak >= 2 or i % 8 == 0):
+            hsv_now = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+            mask_now = cv2.inRange(hsv_now, (0, 0, 150), (180, 80, 255))
+            mask_now = cv2.morphologyEx(mask_now, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
+            fill_cur, ring_cur = _disk_fill(mask_now, cx, cy, R_px)
+            cold2 = найти_диск(frame)
+            if cold2 is not None:
+                fill_c, ring_c = _disk_fill(mask_now, cold2[0], cold2[1], cold2[2])
+                better = (fill_c > fill_cur + 0.05) or (ring_c > ring_cur + 0.08 and fill_c >= fill_cur)
+                if better and (prev_r is None or abs(cold2[2] - R_px) / max(R_px, 1) < 0.30):
+                    # если есть метки — cold обязан их содержать
+                    if centers and any(
+                        math.hypot(mx - cold2[0], my - cold2[1]) > 1.02 * cold2[2]
+                        for mx, my in centers.values()
+                    ):
+                        pass
+                    else:
+                        cx, cy, R_px, disk_score = cold2
+                        low_q_streak = 0
+
         мм_на_px = None
         beta = None
         q = 0.0
         if cx is not None and R_px is not None and R_px > 1:
             мм_на_px = R_мм / R_px
             k.R_диска_px = R_px
-            # при сильном перекрытии и ≥2 метках — слегка подтянуть центр к Kabsch
-            if len(centers) >= 2:
-                kab = _kabsch_уточнение(centers, sides, раскладка, r_m_yaml)
-                if kab is not None:
-                    kx, ky, kb, _ = kab
-                    # смешиваем только если Kabsch рядом с диском
-                    if math.hypot(kx - cx, ky - cy) < 0.35 * R_px:
-                        cx = 0.7 * cx + 0.3 * kx
-                        cy = 0.7 * cy + 0.3 * ky
-            beta, q_m = _beta_из_меток(centers, cx, cy, углы, prev_beta)
-            q = 0.35 * disk_score + 0.65 * q_m if beta is not None else 0.25 * disk_score
-            if beta is None and prev_beta is not None:
-                beta = prev_beta  # угол держим, центр от диска уже есть
-                q = max(q, 0.28)
+            # если метки пропали из-за блюра — берём предсказанные позиции
+            centers_for_beta = centers
+            predicted_only = False
+            if not centers_for_beta and prev_centers and prev_cx is not None:
+                dβ = prev_omega * dt
+                cos_b, sin_b = math.cos(dβ), math.sin(dβ)
+                pred: dict[int, tuple[float, float]] = {}
+                for id_, (mx, my) in prev_centers.items():
+                    dx, dy = mx - prev_cx, my - prev_cy
+                    pred[id_] = (
+                        prev_cx + dx * cos_b + dy * sin_b,
+                        prev_cy - dx * sin_b + dy * cos_b,
+                    )
+                centers_for_beta = pred
+                predicted_only = True
+            beta, q_m = _beta_из_меток(centers_for_beta, cx, cy, углы, prev_beta)
+            if predicted_only and beta is not None:
+                q_m *= 0.55  # предсказание слабее детекции
+            if beta is not None:
+                q = 0.35 * disk_score + 0.65 * q_m
+            else:
+                # круг без β: Q следует за disk_score (плохой круг → низкий Q → recovery)
+                q = 0.55 * disk_score + 0.15
+            if beta is None and prev_beta is not None and disk_score >= 0.45:
+                beta = prev_beta + prev_omega * dt
+                q = max(q, 0.38)
         elif len(centers) >= 2:
             kab = _kabsch_уточнение(centers, sides, раскладка, r_m_yaml)
             if kab is not None:
                 cx, cy, beta, мм_на_px = kab
                 q = 0.4
                 beta = _развернуть_к(prev_beta, beta)
+                if prev_r:
+                    k.R_диска_px = prev_r
+        elif prev_cx is not None and prev_cy is not None and prev_r is not None:
+            # нет диска и меток — держим позу (хвост не рвём)
+            cx, cy, R_px = prev_cx, prev_cy, prev_r
+            мм_на_px = R_мм / R_px
+            k.R_диска_px = R_px
+            beta = (prev_beta + prev_omega * dt) if prev_beta is not None else None
+            q = 0.2
 
         if cx is not None and cy is not None and мм_на_px is not None:
             k.cx_px = cx
@@ -334,11 +501,20 @@ def трек_видео(
             k.мм_на_px = мм_на_px
             k.beta_рад = beta
             k.quality = float(q)
-            prev_cx, prev_cy = cx, cy
+            low_q_streak = low_q_streak + 1 if q < 0.40 else 0
             if k.R_диска_px:
                 prev_r = k.R_диска_px
+            # ω из β
+            if beta is not None and prev_beta is not None:
+                dβ = _развернуть_к(prev_beta, beta) - prev_beta
+                prev_omega = 0.7 * prev_omega + 0.3 * (dβ / dt)
+            prev_cx, prev_cy = cx, cy
             if beta is not None:
                 prev_beta = beta
+            if centers:
+                prev_centers = dict(centers)
+            elif low_q_streak > 30:
+                prev_centers = {}
 
         кадры.append(k)
         i += 1
