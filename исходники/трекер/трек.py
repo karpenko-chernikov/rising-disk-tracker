@@ -1,9 +1,8 @@
-"""Детекция ArUco и оценка позы диска по кадрам.
+"""Детекция диска + ArUco.
 
-Важно: часто видно 1–2 метки (стойка закрывает). Центр восстанавливаем
-по известной раскладке; при одной метке опираемся на предыдущий кадр
-(окружность радиуса r_m), а не на ориентацию квадрата — она при клейке
-произвольна и даёт «лучи» на оверлее.
+Идея: на каждом кадре ищем белый диск (круг) → центр и масштаб (мм/px).
+Метки нужны для угла β. Достаточно **одной** видимой метки: β = угол(метка−центр) − θ_id.
+Две–три метки уточняют β. Так нет скачка центра при пропаже меток за стойкой.
 """
 
 from __future__ import annotations
@@ -29,8 +28,9 @@ class КадрПоза:
     n_меток: int = 0
     ids: list[int] = field(default_factory=list)
     quality: float = 0.0
-    углы_меток_px: dict[int, np.ndarray] = field(default_factory=dict)  # id -> (4,2)
+    углы_меток_px: dict[int, np.ndarray] = field(default_factory=dict)
     центры_меток_px: dict[int, tuple[float, float]] = field(default_factory=dict)
+    R_диска_px: float | None = None
 
 
 def _словарь(имя: str):
@@ -42,7 +42,6 @@ def _детектор(словарь):
     params.adaptiveThreshWinSizeMin = 3
     params.adaptiveThreshWinSizeMax = 23
     params.minMarkerPerimeterRate = 0.01
-    # меньше ложных срабатываний на бликах/краях стойки
     params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
     return cv2.aruco.ArucoDetector(словарь, params)
 
@@ -57,172 +56,175 @@ def _сторона_px(corners: np.ndarray) -> float:
     return float(np.mean(d))
 
 
-def _kabsch(P: np.ndarray, Q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """P,Q: (N,2) модель и наблюдение (мм). Q ≈ P @ R.T + t."""
-    assert P.shape == Q.shape and P.shape[0] >= 2
-    pc = P.mean(axis=0)
-    qc = Q.mean(axis=0)
-    P0 = P - pc
-    Q0 = Q - qc
-    H = P0.T @ Q0
-    U, _, Vt = np.linalg.svd(H)
-    R = Vt.T @ U.T
-    if np.linalg.det(R) < 0:
-        Vt[-1, :] *= -1
-        R = Vt.T @ U.T
-    t = qc - pc @ R.T
-    return R, t
-
-
-def _угол_из_R(R: np.ndarray) -> float:
-    return float(math.atan2(R[1, 0], R[0, 0]))
-
-
 def _известные_id(раскладка: dict[str, Any]) -> set[int]:
     return {int(k) for k in (раскладка.get("углы_меток_град") or {})}
 
 
-def поза_из_меток(
-    centers_px: dict[int, tuple[float, float]],
-    sides_px: dict[int, float],
-    раскладка: dict[str, Any],
-) -> tuple[float, float, float, float, float] | None:
-    """≥2 известных метки → Kabsch. Возвращает cx, cy, beta, мм_на_px, quality."""
-    a_мм = float(раскладка["сторона_aruco_мм"])
-    r_m = float(раскладка["радиус_меток_мм"])
-    углы = {int(k): float(v) for k, v in раскладка["углы_меток_град"].items()}
-
-    ids = [i for i in centers_px if i in углы]
-    if len(ids) < 2:
-        return None
-
-    sides = [sides_px[i] for i in ids if i in sides_px]
-    if not sides:
-        return None
-    px_на_мм = float(np.median(sides) / a_мм)
-    if px_на_мм <= 1e-6:
-        return None
-    мм_на_px = 1.0 / px_на_мм
-
-    P = []
-    Q = []
-    for i in ids:
-        th = math.radians(углы[i])
-        P.append([r_m * math.cos(th), r_m * math.sin(th)])
-        cx, cy = centers_px[i]
-        Q.append([cx * мм_на_px, -cy * мм_на_px])
-    P = np.asarray(P, dtype=float)
-    Q = np.asarray(Q, dtype=float)
-    R, t = _kabsch(P, Q)
-    beta = _угол_из_R(R)
-    cx_px = t[0] / мм_на_px
-    cy_px = -t[1] / мм_на_px
-    pred = (P @ R.T) + t
-    err = float(np.linalg.norm(pred - Q, axis=1).mean())
-    # для 2 точек err≈0 всегда; качество ~ числу меток + штраф за несостыковку масштаба сторон
-    side_spread = float(np.std(sides) / (np.mean(sides) + 1e-9))
-    quality = float(
-        min(1.0, len(ids) / 3.0)
-        * max(0.0, 1.0 - err / max(r_m, 1.0))
-        * max(0.0, 1.0 - 2.0 * side_spread)
-    )
-    if quality < 0.15:
-        return None
-    return cx_px, cy_px, beta, мм_на_px, max(quality, 0.2)
+def _развернуть_к(prev: float | None, ang: float) -> float:
+    if prev is None:
+        return ang
+    d = ang - prev
+    d = (d + math.pi) % (2 * math.pi) - math.pi
+    return prev + d
 
 
-def поза_одна_метка(
-    id_: int,
-    corners: np.ndarray,
-    раскладка: dict[str, Any],
+def найти_диск(
+    frame: np.ndarray,
     *,
     prev_cx: float | None = None,
     prev_cy: float | None = None,
-    prev_beta: float | None = None,
-) -> tuple[float, float, float, float, float] | None:
-    """Одна метка: центр на окружности r_m вокруг метки, ближе к прошлому центру.
+    prev_r: float | None = None,
+) -> tuple[float, float, float, float] | None:
+    """Белый диск на тёмном фоне → (cx, cy, R_px, score).
 
-    Ориентацию квадрата НЕ используем как основной сигнал — при клейке наклейка
-    может быть повёрнута как угодно, отсюда «лучи» на оверлее.
+    Стойка перекрывает диск → контур «полумесяц», круглость падает до ~0.3 —
+    поэтому порог мягкий, а при наличии прошлого кадра сильно штрафуем уезд.
     """
+    h, w = frame.shape[:2]
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (0, 0, 150), (180, 80, 255))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8), iterations=2)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8), iterations=1)
+
+    min_r = 0.12 * min(w, h)
+    max_r = 0.55 * min(w, h)
+    best = None
+    best_score = -1e9
+
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    for c in cnts:
+        area = cv2.contourArea(c)
+        if area < math.pi * (min_r**2) * 0.2:
+            continue
+        (cx, cy), r = cv2.minEnclosingCircle(c)
+        if r < min_r or r > max_r:
+            continue
+        circ = float(area / (math.pi * r * r + 1e-9))
+        # стойка «откусывает» сегмент → circ часто 0.28–0.45
+        if circ < 0.25:
+            continue
+        score = circ * 2.0 + min(area, 1e7) / 1e6
+        if prev_cx is not None and prev_cy is not None and prev_r is not None:
+            dist = math.hypot(cx - prev_cx, cy - prev_cy)
+            dr = abs(r - prev_r) / max(prev_r, 1.0)
+            score += 4.0 * max(0.0, 1.0 - dist / max(0.5 * prev_r, 1.0))
+            score += 2.5 * max(0.0, 1.0 - dr)
+            if dist > 0.6 * prev_r:
+                score -= 2.0
+        if score > best_score:
+            best_score = score
+            best = (float(cx), float(cy), float(r), float(min(1.0, max(0.0, circ))))
+
+    # Hough по краю маски — устойчивее к полумесяцу
+    edges = cv2.Canny(mask, 50, 150)
+    min_h = int(min_r)
+    max_h = int(max_r)
+    circles = cv2.HoughCircles(
+        edges,
+        cv2.HOUGH_GRADIENT,
+        dp=1.2,
+        minDist=int(0.4 * min(w, h)),
+        param1=100,
+        param2=25,
+        minRadius=min_h,
+        maxRadius=max_h,
+    )
+    if circles is not None:
+        for x, y, r in circles[0]:
+            cx, cy, r = float(x), float(y), float(r)
+            # сколько белого внутри кольца
+            yy, xx = np.ogrid[:h, :w]
+            ring = ((xx - cx) ** 2 + (yy - cy) ** 2 <= r**2) & (
+                (xx - cx) ** 2 + (yy - cy) ** 2 >= (0.55 * r) ** 2
+            )
+            fill = float(mask[ring].mean() / 255.0) if ring.any() else 0.0
+            if fill < 0.35:
+                continue
+            score = 1.5 + fill
+            if prev_cx is not None and prev_cy is not None and prev_r is not None:
+                dist = math.hypot(cx - prev_cx, cy - prev_cy)
+                dr = abs(r - prev_r) / max(prev_r, 1.0)
+                score += 4.0 * max(0.0, 1.0 - dist / max(0.5 * prev_r, 1.0))
+                score += 2.5 * max(0.0, 1.0 - dr)
+            if score > best_score:
+                best_score = score
+                best = (cx, cy, r, float(min(1.0, fill)))
+
+    return best
+
+
+def _beta_из_меток(
+    centers: dict[int, tuple[float, float]],
+    cx: float,
+    cy: float,
+    углы: dict[int, float],
+    prev_beta: float | None,
+) -> tuple[float | None, float]:
+    """β по одной или нескольким меткам относительно известного центра диска."""
+    betas = []
+    for id_, (mx, my) in centers.items():
+        if id_ not in углы:
+            continue
+        # угол метки в системе кадра (y вверх)
+        ang = math.atan2(-(my - cy), mx - cx)
+        th = math.radians(углы[id_])
+        betas.append(ang - th)
+    if not betas:
+        return None, 0.0
+    # среднее на окружности относительно prev
+    if prev_beta is not None:
+        betas = [_развернуть_к(prev_beta, b) for b in betas]
+        beta = float(np.mean(betas))
+    else:
+        # взять первую и развернуть остальные к ней
+        b0 = betas[0]
+        betas = [_развернуть_к(b0, b) for b in betas]
+        beta = float(np.mean(betas))
+    # согласованность
+    if len(betas) == 1:
+        q = 0.55
+    else:
+        spread = float(np.std(betas))
+        q = float(min(1.0, 0.55 + 0.45 * (len(betas) - 1) / 2.0) * max(0.0, 1.0 - spread))
+    return beta, q
+
+
+def _kabsch_уточнение(
+    centers: dict[int, tuple[float, float]],
+    sides: dict[int, float],
+    раскладка: dict[str, Any],
+    r_m: float,
+) -> tuple[float, float, float, float] | None:
+    """Опционально: при ≥2 метках уточнить центр Kabsch (если диск сильно перекрыт)."""
     a_мм = float(раскладка["сторона_aruco_мм"])
-    r_m = float(раскладка["радиус_меток_мм"])
-    R_мм = float(раскладка.get("R_мм") or (r_m / 0.6))
     углы = {int(k): float(v) for k, v in раскладка["углы_меток_град"].items()}
-    if id_ not in углы:
+    ids = [i for i in centers if i in углы]
+    if len(ids) < 2:
         return None
-
-    side = _сторона_px(corners)
-    if side < 4:
+    side_list = [sides[i] for i in ids if i in sides]
+    if not side_list:
         return None
-    мм_на_px = a_мм / side
-    r_px = r_m / мм_на_px
-    mx, my = float(corners[:, 0].mean()), float(corners[:, 1].mean())
-    th = math.radians(углы[id_])
-
-    if prev_cx is not None and prev_cy is not None:
-        dx, dy = mx - prev_cx, my - prev_cy
-        n = math.hypot(dx, dy)
-        if n < 1e-3:
-            return None
-        # центр = метка − r · направление «от центра к метке» (из прошлого кадра)
-        cx = mx - r_px * dx / n
-        cy = my - r_px * dy / n
-        # согласованность: расстояние метка–центр ≈ r_px
-        dist = math.hypot(mx - cx, my - cy)
-        if abs(dist - r_px) > 0.25 * r_px:
-            return None
-        # выброс: центр не должен улетать дальше ~R
-        jump = math.hypot(cx - prev_cx, cy - prev_cy)
-        max_jump = max(0.35 * (R_мм / мм_на_px), 8.0)
-        if jump > max_jump:
-            return None
-        rel_x = (mx - cx) * мм_на_px
-        rel_y = -(my - cy) * мм_на_px
-        ang_obs = math.atan2(rel_y, rel_x)
-        beta = ang_obs - th
-        if prev_beta is not None:
-            # выбрать beta ближайший к предыдущему (развёртка)
-            d = beta - prev_beta
-            d = (d + math.pi) % (2 * math.pi) - math.pi
-            beta = prev_beta + d
-        return cx, cy, beta, мм_на_px, 0.42
-
-    # Первый кадр без истории: грубо из ориентации квадрата (только старт)
-    v = corners[1] - corners[0]
-    ang_marker = -math.atan2(float(v[1]), float(v[0]))
-    beta = ang_marker - th
-    dx = r_m * math.cos(th + beta) / мм_на_px
-    dy = -r_m * math.sin(th + beta) / мм_на_px
-    cx = mx - dx
-    cy = my - dy
-    return cx, cy, beta, мм_на_px, 0.25
-
-
-def _отсеять_выбросы_центра(кадры: list[КадрПоза], раскладка: dict[str, Any]) -> None:
-    """Обнуляет позы, где центр прыгнул нереально далеко между соседними валидными кадрами."""
-    R_мм = float(раскладка.get("R_мм") or 50.0)
-    last_i = None
-    for i, k in enumerate(кадры):
-        if k.cx_px is None or k.мм_на_px is None:
-            continue
-        if last_i is None:
-            last_i = i
-            continue
-        prev = кадры[last_i]
-        dt = max(k.t - prev.t, 1e-3)
-        jump = math.hypot(k.cx_px - prev.cx_px, k.cy_px - prev.cy_px)  # type: ignore[operator]
-        # макс. разумная скорость центра ~ 2R за 0.05 с при хаосе; порог мягкий
-        max_jump = (2.0 * R_мм / float(prev.мм_на_px)) * max(dt / 0.05, 1.0)
-        max_jump = max(max_jump, 12.0)
-        if jump > max_jump and k.n_меток < 2:
-            k.cx_px = None
-            k.cy_px = None
-            k.beta_рад = None
-            k.мм_на_px = None
-            k.quality = 0.0
-            continue
-        last_i = i
+    мм_на_px = a_мм / float(np.median(side_list))
+    P, Q = [], []
+    for i in ids:
+        th = math.radians(углы[i])
+        P.append([r_m * math.cos(th), r_m * math.sin(th)])
+        mx, my = centers[i]
+        Q.append([mx * мм_на_px, -my * мм_на_px])
+    P = np.asarray(P, float)
+    Q = np.asarray(Q, float)
+    pc, qc = P.mean(0), Q.mean(0)
+    H = (P - pc).T @ (Q - qc)
+    U, _, Vt = np.linalg.svd(H)
+    R = Vt.T @ U.T
+    if np.linalg.det(R) < 0:
+        Vt[-1] *= -1
+        R = Vt.T @ U.T
+    t = qc - pc @ R.T
+    cx = float(t[0] / мм_на_px)
+    cy = float(-t[1] / мм_на_px)
+    beta = float(math.atan2(R[1, 0], R[0, 0]))
+    return cx, cy, beta, мм_на_px
 
 
 def трек_видео(
@@ -232,7 +234,6 @@ def трек_видео(
     макс_кадров: int | None = None,
     прогресс_каждые: int = 60,
 ) -> tuple[list[КадрПоза], dict[str, Any]]:
-    """Проходит видео, возвращает список поз и info (fps, размер…)."""
     cap = cv2.VideoCapture(str(path))
     if not cap.isOpened():
         raise RuntimeError(f"Не удалось открыть видео: {path}")
@@ -245,9 +246,14 @@ def трек_видео(
     словарь = _словарь(раскладка.get("семейство_aruco", "DICT_4X4_50"))
     det = _детектор(словарь)
     known = _известные_id(раскладка)
+    углы = {int(k): float(v) for k, v in раскладка["углы_меток_град"].items()}
+    R_мм = float(раскладка["R_мм"])
+    r_m_yaml = float(раскладка["радиус_меток_мм"])
 
     кадры: list[КадрПоза] = []
-    prev_cx = prev_cy = prev_beta = None
+    prev_cx = prev_cy = prev_r = prev_beta = None
+    # сглаживание центра диска (диск двигается медленно)
+    alpha = 0.35
     i = 0
     while True:
         ok, frame = cap.read()
@@ -256,9 +262,12 @@ def трек_видео(
         if макс_кадров is not None and i >= макс_кадров:
             break
         t = i / fps
+
+        # --- диск ---
+        disk = найти_диск(frame, prev_cx=prev_cx, prev_cy=prev_cy, prev_r=prev_r)
+        # --- метки ---
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, _ = det.detectMarkers(gray)
-
         centers: dict[int, tuple[float, float]] = {}
         sides: dict[int, float] = {}
         углы_px: dict[int, np.ndarray] = {}
@@ -266,23 +275,11 @@ def трек_видео(
             for c, idv in zip(corners, ids.flatten()):
                 id_ = int(idv)
                 if id_ not in known:
-                    continue  # чужие/ложные ID не используем
+                    continue
                 pts = c.reshape(4, 2).astype(float)
                 углы_px[id_] = pts
                 centers[id_] = (float(pts[:, 0].mean()), float(pts[:, 1].mean()))
                 sides[id_] = _сторона_px(pts)
-
-        поза = поза_из_меток(centers, sides, раскладка) if len(centers) >= 2 else None
-        if поза is None and len(centers) == 1:
-            id0 = next(iter(centers))
-            поза = поза_одна_метка(
-                id0,
-                углы_px[id0],
-                раскладка,
-                prev_cx=prev_cx,
-                prev_cy=prev_cy,
-                prev_beta=prev_beta,
-            )
 
         k = КадрПоза(
             t=t,
@@ -291,29 +288,71 @@ def трек_видео(
             углы_меток_px=углы_px,
             центры_меток_px=centers,
         )
-        if поза is not None:
-            cx, cy, beta, мм_на_px, q = поза
+
+        cx = cy = R_px = None
+        disk_score = 0.0
+        if disk is not None:
+            cx_r, cy_r, R_px, disk_score = disk
+            if prev_cx is not None:
+                cx = (1 - alpha) * prev_cx + alpha * cx_r
+                cy = (1 - alpha) * prev_cy + alpha * cy_r
+                R_px = (1 - alpha) * prev_r + alpha * R_px if prev_r else R_px
+            else:
+                cx, cy = cx_r, cy_r
+
+        # если диска нет, но есть ≥2 метки — fallback Kabsch
+        мм_на_px = None
+        beta = None
+        q = 0.0
+        if cx is not None and R_px is not None and R_px > 1:
+            мм_на_px = R_мм / R_px
+            k.R_диска_px = R_px
+            # при сильном перекрытии и ≥2 метках — слегка подтянуть центр к Kabsch
+            if len(centers) >= 2:
+                kab = _kabsch_уточнение(centers, sides, раскладка, r_m_yaml)
+                if kab is not None:
+                    kx, ky, kb, _ = kab
+                    # смешиваем только если Kabsch рядом с диском
+                    if math.hypot(kx - cx, ky - cy) < 0.35 * R_px:
+                        cx = 0.7 * cx + 0.3 * kx
+                        cy = 0.7 * cy + 0.3 * ky
+            beta, q_m = _beta_из_меток(centers, cx, cy, углы, prev_beta)
+            q = 0.35 * disk_score + 0.65 * q_m if beta is not None else 0.25 * disk_score
+            if beta is None and prev_beta is not None:
+                beta = prev_beta  # угол держим, центр от диска уже есть
+                q = max(q, 0.28)
+        elif len(centers) >= 2:
+            kab = _kabsch_уточнение(centers, sides, раскладка, r_m_yaml)
+            if kab is not None:
+                cx, cy, beta, мм_на_px = kab
+                q = 0.4
+                beta = _развернуть_к(prev_beta, beta)
+
+        if cx is not None and cy is not None and мм_на_px is not None:
             k.cx_px = cx
             k.cy_px = cy
-            k.beta_рад = beta
             k.мм_на_px = мм_на_px
-            k.quality = q
-            prev_cx, prev_cy, prev_beta = cx, cy, beta
-        кадры.append(k)
+            k.beta_рад = beta
+            k.quality = float(q)
+            prev_cx, prev_cy = cx, cy
+            if k.R_диска_px:
+                prev_r = k.R_диска_px
+            if beta is not None:
+                prev_beta = beta
 
+        кадры.append(k)
         i += 1
         if прогресс_каждые and i % прогресс_каждые == 0:
             print(f"  кадр {i}/{n_frames or '?'}…")
 
     cap.release()
-    _отсеять_выбросы_центра(кадры, раскладка)
-
     info = {
         "fps": fps,
         "n_frames": len(кадры),
         "width": w,
         "height": h,
         "путь": str(path),
+        "метод": "диск+метки",
     }
     return кадры, info
 
@@ -323,26 +362,21 @@ def привязать_метры(
     *,
     окно_нуля_с: float = 2.0,
 ) -> tuple[list[КадрПоза], dict[str, Any]]:
-    """Y,Z в метрах: начало координат — медиана центра за первые окно_нуля_с.
-    Оси: +Y вправо по кадру, +Z вверх по кадру (инверсия py).
-    """
-    # для нуля предпочитаем кадры с ≥2 метками
-    good = [
-        k
-        for k in кадры
-        if k.cx_px is not None and k.мм_на_px is not None and k.n_меток >= 2
-    ]
-    if not good:
-        good = [k for k in кадры if k.cx_px is not None and k.мм_на_px is not None]
+    """Y,Z в метрах: нуль — медиана центра за первые окно_нуля_с."""
+    good = [k for k in кадры if k.cx_px is not None and k.мм_на_px is not None]
     if not good:
         return кадры, {"origin": None, "доля_трека": 0.0}
 
-    t0 = good[0].t
-    early = [k for k in good if k.t <= t0 + окно_нуля_с]
-    if not early:
-        early = good[: max(1, len(good) // 20)]
+    # для нуля предпочитаем кадры с метками (уверенный β не обязателен)
+    preferred = [k for k in good if k.n_меток >= 1 and k.quality >= 0.3]
+    base = preferred if preferred else good
 
-    мм_на_px = float(np.median([k.мм_на_px for k in early]))
+    t0 = base[0].t
+    early = [k for k in base if k.t <= t0 + окно_нуля_с]
+    if not early:
+        early = base[: max(1, len(base) // 20)]
+
+    мм_на_px = float(np.median([k.мм_на_px for k in early if k.мм_на_px]))
     ox = float(np.median([k.cx_px for k in early]))
     oy = float(np.median([k.cy_px for k in early]))
 
@@ -352,11 +386,7 @@ def привязать_метры(
         if k.beta_рад is None:
             betas.append(None)
             continue
-        b = k.beta_рад
-        if last is not None:
-            d = b - last
-            d = (d + math.pi) % (2 * math.pi) - math.pi
-            b = last + d
+        b = _развернуть_к(last, k.beta_рад)
         betas.append(b)
         last = b
 
@@ -369,11 +399,10 @@ def привязать_метры(
         k.мм_на_px = мм_на_px
 
     n_valid = sum(1 for k in кадры if k.Y_м is not None)
-    доля = n_valid / max(len(кадры), 1)
     meta = {
         "origin_px": [ox, oy],
         "мм_на_px": мм_на_px,
-        "доля_трека": доля,
+        "доля_трека": n_valid / max(len(кадры), 1),
         "окно_нуля_с": окно_нуля_с,
     }
     return кадры, meta

@@ -56,6 +56,16 @@ def сохранить_оверлей(
             break
         k = кадры[i]
 
+        if k.R_диска_px is not None and k.cx_px is not None and k.cy_px is not None:
+            cv2.circle(
+                frame,
+                (int(round(k.cx_px)), int(round(k.cy_px))),
+                int(round(k.R_диска_px)),
+                (0, 200, 80),
+                2,
+                cv2.LINE_AA,
+            )
+
         for id_, pts in k.углы_меток_px.items():
             pts_i = pts.astype(np.int32).reshape(-1, 1, 2)
             cv2.polylines(frame, [pts_i], True, (0, 255, 255), 2)
@@ -72,19 +82,15 @@ def сохранить_оверлей(
                     cv2.LINE_AA,
                 )
 
-        # Хвост только по уверенным кадрам; разрыв — не соединять «лучами»
-        уверен = (
-            k.cx_px is not None
-            and k.cy_px is not None
-            and k.quality >= 0.2
-            and (k.n_меток >= 2 or k.quality >= 0.35)
-        )
-        if уверен:
+        # Хвост по любому принятому центру (вкл. 1 метка / короткое удержание)
+        есть_центр = k.cx_px is not None and k.cy_px is not None and k.quality >= 0.18
+        if есть_центр:
             cx, cy = int(round(k.cx_px)), int(round(k.cy_px))
             if trail:
                 px, py = trail[-1]
-                if math.hypot(cx - px, cy - py) > 0.25 * min(w, h):
-                    trail.clear()  # большой скачок — новый сегмент
+                # обрыв только на совсем диком скачке (иначе «пропал трек»)
+                if math.hypot(cx - px, cy - py) > 0.35 * min(w, h):
+                    trail.clear()
             trail.append((cx, cy))
             if режим_хвоста == "ускользающий" and len(trail) > trail_len:
                 trail = trail[-trail_len:]
@@ -113,8 +119,8 @@ def сохранить_оверлей(
                     frame, (cx, cy), (cx + dx, cy + dy), (255, 0, 255), 2, tipLength=0.3
                 )
         else:
-            # пауза детекции — не тянуть линию через дыру
-            if режим_хвоста == "ускользающий":
+            # длинная дыра без центра — сегмент хвоста закрываем
+            if режим_хвоста == "ускользающий" and trail:
                 trail.clear()
 
         lines = [
